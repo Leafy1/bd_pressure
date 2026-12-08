@@ -1,3 +1,4 @@
+import re
 import logging
 import math
 import statistics
@@ -154,6 +155,8 @@ class BD_Pressure_Advance:
         self.reactor = self.printer.get_reactor()
         self.port = config.get("port")
         self.old_res=''
+        self._rxbuf = ''
+        self.read_misses = 0
         # if config.get("resistance1", None) is None:
         self.thrhold = config.getint('thrhold', 4, minval=1) 
         if "i2c" in self.port:  
@@ -309,6 +312,8 @@ class BD_Pressure_Advance:
                lambda print_time: self._set_pin(print_time, self._invert_stepper_x==False))  
 
         self.PA_data=[] 
+        self._rxbuf = ''
+        self.read_misses = 0
         self.last_state = 1
         response = ""
         if "usb" == self.port:
@@ -401,36 +406,52 @@ class BD_Pressure_Advance:
         elif 'stop' in str_data:
             self.last_state=0
                         
-    def cmd_read(self, gcmd):    
-        self.bdw_data = ''    
-        buffer = bytearray()
-        response = ""
-       # self.gcode.respond_info("cmd_read %s"%self.bd_name)
+    def _usb_read_result(self, timeout=1.5):
+        # Local fix: the board pushes "R:a,b,c,d,e" lines over a CH340 at
+        # 38400 baud. Reading only in_waiting bytes split lines in two ("R" /
+        # ":17,10,...") and an empty read re-used the previous result. Keep a
+        # persistent buffer, wait for a complete line, take the newest one.
+        deadline = self.reactor.monotonic() + timeout
+        while True:
+            try:
+                n = self.usb.in_waiting
+                if n:
+                    self._rxbuf += self.usb.read(n).decode('utf-8', errors='ignore')
+            except Exception:
+                logging.exception("bdpressure: usb read failed")
+                return None
+            lines = self._rxbuf.split('\n')
+            self._rxbuf = lines.pop()  # incomplete tail stays buffered
+            found = None
+            for ln in lines:
+                ln = ln.strip()
+                if ln:
+                    logging.info("bdpressure rx: %r" % (ln,))
+                m = re.search(r'R:(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)', ln)
+                if m:
+                    found = 'R:' + ','.join(m.groups())
+            if found is not None:
+                return found
+            now = self.reactor.monotonic()
+            if now >= deadline:
+                return None
+            self.reactor.pause(now + 0.02)
+
+    def cmd_read(self, gcmd):
         if "usb" == self.port:
             if self.usb.is_open:
-               # self.usb.write('R;\n'.encode())
-                self.usb.timeout = 1
-                
-                try:
-                    response = self.usb.read(self.usb.in_waiting or 1).decode('utf-8', errors='ignore').strip() 
-                   # response += self.usb.readline().decode('utf-8', errors='ignore').strip()
-                    #self.usb.write('l;'.encode())
-                   # self.gcode.respond_info("%s: %s........"%(self.bd_name,response))
-                except:
+                res = self._usb_read_result()
+                if res is None:
+                    self.read_misses += 1
+                    self.gcode.respond_info("%s: no reply (VALUE=%s, misses=%d)"
+                                            % (self.bd_name, gcmd.get('VALUE', '?'), self.read_misses))
                     return False
-                if response:
-                    self.old_res=response
-                    self.pa_data_process(gcmd,response)
-                else:
-                    self.pa_data_process(gcmd,self.old_res)
-                    
+                self.old_res = res
+                self.pa_data_process(gcmd, res)
         elif "i2c" == self.port:
             response = self.read_register('_measure_data', 32).decode('utf-8', errors='ignore').strip('\0')
-            self.pa_data_process(gcmd,response)
-        #if self.is_debug == True:
-        #    self.gcode.respond_info("bdwidth, port:%s, width:%.3f mm (%d),motion:%d" % (self.port,self.lastFilamentWidthReading,
-         #                                        self.raw_width,self.lastMotionReading))          
-        return True       
+            self.pa_data_process(gcmd, response)
+        return True
 
     def read_register(self, reg_name, read_len):
         # read a single register
@@ -466,12 +487,13 @@ class BD_Pressure_Advance:
     def cmd_stop(self, gcmd):
         
         self.stop_pa(gcmd)     
-        if len(self.PA_data)>=5: 
-            self.PA_data.pop(0)
-            self.PA_data.pop(1)
-            self.PA_data.pop(2)
-            self.PA_data.pop(3)
-            self.PA_data.pop(4)
+        self.gcode.respond_info("%s: %d readings, %d missed replies"
+                                % (self.bd_name, len(self.PA_data), self.read_misses))
+        if len(self.PA_data)>=8:
+            # Local fix: drop the first 5 warm-up passes (the original popped
+            # indices 0..4 in turn, i.e. every other item, and raised
+            # IndexError with 5-8 readings).
+            del self.PA_data[:5]
            # for s_pa in self.PA_data:
            #     if s_pa[5]<0 or s_pa[4]<=0:
             #        self.PA_data.remove(s_pa)
@@ -501,7 +523,7 @@ class BD_Pressure_Advance:
             self.gcode.run_script_from_command(set_pa)
             
         else:
-            self.gcode.respond_info("No PA calibration data or number is <=5") 
+            self.gcode.respond_info("No PA calibration data or fewer than 8 readings; PA left unchanged") 
          
     def cmd_reset_probe(self, gcmd):
         toolhead = self.printer.lookup_object('toolhead')
